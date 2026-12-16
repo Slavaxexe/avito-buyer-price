@@ -1,8 +1,11 @@
 import json
+import os
 import random
+import sys
 import re
-from copy import deepcopy
 from zipfile import ZipFile
+
+os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
 
 import numpy as np
 import pandas as pd
@@ -12,8 +15,10 @@ from transformers import AutoModelForQuestionAnswering, AutoTokenizer, get_linea
 
 random.seed(42)
 torch.manual_seed(42)
+torch.use_deterministic_algorithms(True)
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
+bf16 = device == 'cuda' and torch.cuda.is_bf16_supported()
 model_name = 'DeepPavlov/rubert-base-cased-conversational'
 # Версия с весами в формате safetensors
 revision = 'adcef1f96fcd01a251690eb44bfd11d8e2a093dc'
@@ -53,9 +58,11 @@ def get_data(df):
     data = []
     for row in df.itertuples():
         text, messages, pos = get_chat(row)
+        if getattr(row, 'target', 'NONE') != 'NONE' and pos is None:
+            continue
         # Замены для токенизатора не сдвигают границы в исходном тексте.
         s = re.sub(r'[^\w\s.,:;!?/()\-+%]', ' ', text.replace('₽', 'р'))
-        tokens = tokenizer(s, max_length=512, truncation=True, stride=96, return_overflowing_tokens=True)
+        tokens = tokenizer(s, max_length=320, truncation=True, stride=80, return_overflowing_tokens=True)
         for part in tokens.encodings:
             offsets = np.array(part.offsets)
             msg = messages[offsets[:, 0]]
@@ -74,21 +81,18 @@ def prepare(df):
     # Собираем тексты похожей длины, чтобы меньше дополнять их нулями.
     data.sort(key=lambda x: len(x[0]))
     batches = []
-    i = 0
-    while i < len(data):
-        size = 24 if len(data[i][0]) <= 128 else 6
-        batch = data[i:i + size]
+    for i in range(0, len(data), 24):
+        batch = data[i:i + 24]
         ids, msg, l, r, ind, text, offsets = zip(*batch)
         ids = pad_sequence(ids, batch_first=True)
         msg = pad_sequence(msg, batch_first=True)
         batches.append((ids, msg, torch.tensor(l), torch.tensor(r), ind, text, offsets))
-        i += size
     return batches
 
 
 def forward(ids, msg):
     ids = ids.to(device)
-    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=device == 'cuda'):
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16):
         out = model(ids, attention_mask=ids.ne(0))
 
     # Позиция [CLS] соответствует ответу NONE
@@ -143,35 +147,53 @@ with ZipFile('Данные_для_кандидатов.zip') as archive:
     val = pd.read_csv(archive.open('val.csv'), dtype=str)
     test = pd.read_csv(archive.open('test.csv'), dtype=str)
 
-train_data = prepare(train)
-val_data = prepare(val)
 
-epochs = 3
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-5, fused=True)
-steps = epochs * len(train_data)
-scheduler = get_linear_schedule_with_warmup(optimizer, steps // 10, steps)
-loss_fn = torch.nn.CrossEntropyLoss()
-best_f1 = -1
+def save_answer(df, pred, name):
+    ans = df[['chat_id']].copy()
+    ans['target_price'] = pred
+    ans.to_csv(name, index=False)
 
-for epoch in range(epochs):
-    model.train()
-    random.shuffle(train_data)
-    for ids, msg, l, r, *_ in train_data:
-        optimizer.zero_grad()
-        start, end = forward(ids, msg)
-        loss = (loss_fn(start, l.to(device)) + loss_fn(end, r.to(device))) / 2
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1)
-        optimizer.step()
-        scheduler.step()
 
-    print('Эпоха', epoch + 1)
-    f1 = score(val, predict(val_data, len(val)))
-    print('Macro F1', round(f1, 4))
-    if f1 > best_f1:
-        best_f1 = f1
-        weights = deepcopy(model.state_dict())
+def fit(train_data, val_data):
+    epochs = 4
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-5, fused=True)
+    steps = epochs * len(train_data)
+    scheduler = get_linear_schedule_with_warmup(optimizer, steps // 10, steps)
+    loss_fn = torch.nn.CrossEntropyLoss()
+    best_f1 = -1
 
-model.load_state_dict(weights)
-test['target_price'] = predict(prepare(test), len(test))
-test[['chat_id', 'target_price']].to_csv('answer.csv', index=False)
+    for epoch in range(1, epochs + 1):
+        model.train()
+        random.shuffle(train_data)
+        for ids, msg, l, r, *_ in train_data:
+            optimizer.zero_grad()
+            start, end = forward(ids, msg)
+            loss = (loss_fn(start, l.to(device)) + loss_fn(end, r.to(device))) / 2
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1)
+            optimizer.step()
+            scheduler.step()
+
+        print('Эпоха', epoch)
+        pred = predict(val_data, len(val))
+        f1 = score(val, pred)
+        print('Macro F1', round(f1, 6))
+        save_answer(val, pred, f'val_{epoch}.csv')
+        if f1 > best_f1:
+            best_f1 = f1
+            torch.save({'epoch': epoch, 'model': model.state_dict()}, 'best.pt')
+
+
+val_data = prepare(val.drop(columns='target'))
+if '--predict' not in sys.argv:
+    train = train.drop_duplicates('payload', keep=False)
+    train = train[~train.payload.isin(val.payload)]
+    fit(prepare(train), val_data)
+
+checkpoint = torch.load('best.pt', map_location='cpu', weights_only=True)
+model.load_state_dict(checkpoint['model'])
+print('Выбранная эпоха', checkpoint['epoch'])
+pred = predict(val_data, len(val))
+print('Macro F1', round(score(val, pred), 6))
+save_answer(val, pred, 'validation.csv')
+save_answer(test, predict(prepare(test), len(test)), 'answer.csv')
