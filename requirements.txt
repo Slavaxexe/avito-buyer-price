@@ -1,0 +1,5 @@
+numpy==2.2.5
+pandas==2.2.3
+torch==2.13.0
+transformers==5.13.1
+tokenizers==0.22.2

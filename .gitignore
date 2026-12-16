@@ -1,0 +1,10 @@
+*.csv
+*.zip
+*.jsonl
+*.safetensors
+*.pt
+*.pth
+*.bin
+.venv/
+__pycache__/
+.ipynb_checkpoints/
